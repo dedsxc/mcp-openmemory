@@ -5,10 +5,10 @@ This module wires MCP tools onto an existing mem0 REST server so an agent
 can persist and recall memories across sessions.
 
 Tools:
-  * search_memory   -> recall memories relevant to a query
-  * add_memory      -> store a message / fact
-  * list_memories   -> list stored memories for a bucket
-  * delete_memory   -> forget a single memory by id
+  * openmemory_search_memory  -> recall memories relevant to a query
+  * openmemory_add_memory     -> store a message / fact
+  * openmemory_list_memories  -> list stored memories (paginated)
+  * openmemory_delete_memory  -> forget a single memory by id (owner only)
 
 Memory is isolated per ``user_id`` (a "bucket"). The bucket is NEVER chosen by
 the calling LLM: it is derived server-side from trusted HTTP headers injected
@@ -27,22 +27,52 @@ An optional ``agent_id`` sub-scope is derived the same way from the
 to a specific agent (e.g. koda, holmesgpt, librechat) within a user_id.
 When the header is absent, behaviour is unchanged: memories are scoped by
 user_id only and ``agent_id`` stays null.
+
+mem0 deletes by id without any user filter, so ``openmemory_delete_memory``
+first fetches the memory and checks it belongs to the caller's scope.
 """
 
-from typing import Any
+import json
+from typing import Annotated, Any, Literal
+from urllib.parse import quote
 
 import httpx
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.dependencies import get_http_headers
+from pydantic import Field
 
 from .config import Mem0Config
 
 # Initialize configuration
 config = Mem0Config()
 
+# Maximum size (characters of JSON) of a tool response before truncation.
+CHARACTER_LIMIT = 25_000
+
+# mem0 caps GET /memories at this many rows (server ALL_MEMORIES_LIMIT).
+MEM0_LIST_MAX = 1000
+
 # Create FastMCP server instance
 mcp = FastMCP("OpenMemory (mem0)")
+
+READ_ONLY = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": True,
+}
+
+MemoryId = Annotated[
+    str,
+    Field(
+        min_length=1,
+        max_length=128,
+        pattern=r"^[A-Za-z0-9_-]+$",
+        description="Id of the memory, as returned by openmemory_search_memory "
+        "or openmemory_list_memories (e.g. '3f2b8c1e-...').",
+    ),
+]
 
 
 def _headers() -> dict[str, str]:
@@ -113,11 +143,104 @@ def _resolve_agent_id() -> str | None:
     return agent or None
 
 
-@mcp.tool()
+def _http_error(exc: httpx.HTTPStatusError) -> ToolError:
+    """Map a mem0 HTTP error to an actionable ToolError."""
+    status = exc.response.status_code
+    hints = {
+        400: "The request was rejected by mem0; check the tool arguments.",
+        401: "mem0 rejected the credentials; check MEM0_API_KEY on the MCP server.",
+        403: "mem0 denied access; check MEM0_API_KEY permissions.",
+        404: "Not found; use openmemory_list_memories to get valid memory ids.",
+        422: "mem0 could not validate the request; check the tool arguments.",
+        429: "mem0 is rate limiting; wait a few seconds and retry.",
+    }
+    if status in hints:
+        hint = hints[status]
+    elif status >= 500:
+        hint = "mem0 server error; retry later or check the mem0 server logs."
+    else:
+        hint = "Unexpected mem0 response; check the tool arguments."
+    return ToolError(
+        f"mem0 returned HTTP {status} for {exc.request.method} "
+        f"{exc.request.url.path}. {hint}"
+    )
+
+
+async def _mem0_request(method: str, path: str, timeout: int, **kwargs: Any) -> Any:
+    """Call the mem0 REST API and return the decoded JSON body (or None).
+
+    Raises:
+        ToolError: on HTTP errors, timeouts and connection failures, with an
+            actionable message instead of a raw httpx exception.
+    """
+    url = f"{config.base_url}{path}"
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            response = await client.request(method, url, headers=_headers(), **kwargs)
+            response.raise_for_status()
+    except httpx.HTTPStatusError as exc:
+        raise _http_error(exc) from exc
+    except httpx.TimeoutException as exc:
+        raise ToolError(
+            f"mem0 did not answer within {timeout}s ({method} {path}). Retry later; "
+            "if it keeps failing, raise MEM0_TIMEOUT / MEM0_WRITE_TIMEOUT."
+        ) from exc
+    except httpx.RequestError as exc:
+        raise ToolError(
+            f"Cannot reach mem0 at {config.base_url} ({type(exc).__name__}). "
+            "Check MEM0_MEM0_URL and that the mem0 server is running."
+        ) from exc
+    if not response.content:
+        return None
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+def _results(data: Any) -> list[dict[str, Any]]:
+    """Extract the list of memories from a mem0 response."""
+    if isinstance(data, dict):
+        return list(data.get("results") or [])
+    if isinstance(data, list):
+        return data
+    return []
+
+
+def _truncate(payload: dict[str, Any], key: str) -> dict[str, Any]:
+    """Drop trailing items of ``payload[key]`` until the JSON fits CHARACTER_LIMIT."""
+    if len(json.dumps(payload, default=str)) <= CHARACTER_LIMIT:
+        return payload
+    items = payload[key]
+    original = len(items)
+    while items and len(json.dumps(payload, default=str)) > CHARACTER_LIMIT:
+        items.pop()
+    payload["count"] = len(items)
+    payload["truncated"] = True
+    payload["truncation_message"] = (
+        f"Response truncated from {original} to {len(items)} memories to stay "
+        f"under {CHARACTER_LIMIT} characters. Use a smaller 'limit' or a more "
+        "specific query."
+    )
+    return payload
+
+
+@mcp.tool(name="openmemory_search_memory", annotations=READ_ONLY)
 async def search_memory(
-    query: str,
-    limit: int | None = None,
-) -> list[dict[str, Any]]:
+    query: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=2000,
+            description="Natural-language description of what to recall "
+            "(e.g. 'preferred deployment tooling').",
+        ),
+    ],
+    limit: Annotated[
+        int | None,
+        Field(ge=1, le=100, description="Maximum memories to return (default from config)."),
+    ] = None,
+) -> dict[str, Any]:
     """
     Search long-term memory for entries relevant to a query.
 
@@ -127,35 +250,43 @@ async def search_memory(
     The memory bucket is determined automatically from your authenticated
     identity; you cannot and need not specify whose memory to read.
 
-    Args:
-        query: Natural-language description of what to recall.
-        limit: Maximum number of memories to return (default from config).
-
     Returns:
-        A list of memory objects, each with at least ``id`` and ``memory``
-        (the remembered text) plus any relevance ``score`` mem0 provides.
+        {"results": [...], "count": int}. Each memory has at least ``id`` and
+        ``memory`` (the remembered text) plus any relevance ``score``. When the
+        response is too large, ``truncated`` and ``truncation_message`` are set.
     """
-    payload = {
-        "query": query,
-        "filters": {"user_id": _resolve_user_id()},
-        "limit": limit or config.search_limit,
-    }
+    filters: dict[str, str] = {"user_id": _resolve_user_id()}
     agent_id = _resolve_agent_id()
     if agent_id:
-        payload["filters"]["agent_id"] = agent_id
-    async with httpx.AsyncClient(timeout=config.timeout) as client:
-        response = await client.post(
-            f"{config.base_url}/search", headers=_headers(), json=payload
-        )
-        response.raise_for_status()
-        data = response.json()
-    return data.get("results", data if isinstance(data, list) else [])
+        filters["agent_id"] = agent_id
+    payload = {"query": query, "filters": filters, "limit": limit or config.search_limit}
+    data = await _mem0_request("POST", "/search", config.timeout, json=payload)
+    results = _results(data)
+    return _truncate({"results": results, "count": len(results)}, "results")
 
 
-@mcp.tool()
+@mcp.tool(
+    name="openmemory_add_memory",
+    annotations={
+        "readOnlyHint": False,
+        "destructiveHint": False,
+        "idempotentHint": False,
+        "openWorldHint": True,
+    },
+)
 async def add_memory(
-    text: str,
-    role: str = "user",
+    text: Annotated[
+        str,
+        Field(
+            min_length=1,
+            max_length=20000,
+            description="The content to remember (e.g. 'Kien prefers Helm over Kustomize').",
+        ),
+    ],
+    role: Annotated[
+        Literal["user", "assistant"],
+        Field(description="Message role to attribute the text to."),
+    ] = "user",
 ) -> dict[str, Any]:
     """
     Store a new memory (a fact, preference, or exchange) in long-term memory.
@@ -168,75 +299,110 @@ async def add_memory(
     The memory bucket is determined automatically from your authenticated
     identity; you cannot and need not specify whose memory to write.
 
-    Args:
-        text: The content to remember.
-        role: Message role to attribute the text to ("user" or "assistant").
-
     Returns:
         The mem0 response describing what, if anything, was stored.
     """
-    payload = {
+    payload: dict[str, Any] = {
         "messages": [{"role": role, "content": text}],
         "user_id": _resolve_user_id(),
     }
     agent_id = _resolve_agent_id()
     if agent_id:
         payload["agent_id"] = agent_id
-    async with httpx.AsyncClient(timeout=config.write_timeout) as client:
-        response = await client.post(
-            f"{config.base_url}/memories", headers=_headers(), json=payload
-        )
-        response.raise_for_status()
-        return response.json()
+    data = await _mem0_request("POST", "/memories", config.write_timeout, json=payload)
+    if isinstance(data, dict):
+        return data
+    return {"results": _results(data)}
 
 
-@mcp.tool()
-async def list_memories() -> list[dict[str, Any]]:
+@mcp.tool(name="openmemory_list_memories", annotations=READ_ONLY)
+async def list_memories(
+    limit: Annotated[int, Field(ge=1, le=100, description="Maximum memories to return.")] = 20,
+    offset: Annotated[
+        int, Field(ge=0, le=MEM0_LIST_MAX, description="Number of memories to skip.")
+    ] = 0,
+) -> dict[str, Any]:
     """
-    List all stored memories for your authenticated identity's bucket.
+    List stored memories for your authenticated identity's bucket (paginated).
 
     Returns:
-        A list of memory objects with their ids and remembered text.
+        {"results": [...], "count": int, "offset": int, "has_more": bool,
+        "next_offset": int | None} plus ``total`` when mem0 reports it. Call
+        again with ``offset=next_offset`` while ``has_more`` is true.
     """
-    params = {"user_id": _resolve_user_id()}
+    params: dict[str, Any] = {
+        "user_id": _resolve_user_id(),
+        # Fetch one extra row to know whether another page exists.
+        "top_k": min(offset + limit + 1, MEM0_LIST_MAX),
+    }
     agent_id = _resolve_agent_id()
     if agent_id:
         params["agent_id"] = agent_id
-    async with httpx.AsyncClient(timeout=config.timeout) as client:
-        response = await client.get(
-            f"{config.base_url}/memories", headers=_headers(), params=params
-        )
-        response.raise_for_status()
-        data = response.json()
-    return data.get("results", data if isinstance(data, list) else [])
+    data = await _mem0_request("GET", "/memories", config.timeout, params=params)
+    rows = _results(data)
+    page = rows[offset : offset + limit]
+    has_more = len(rows) > offset + limit
+    out: dict[str, Any] = {
+        "results": page,
+        "count": len(page),
+        "offset": offset,
+        "has_more": has_more,
+        "next_offset": offset + len(page) if has_more else None,
+    }
+    if isinstance(data, dict) and isinstance(data.get("total"), int):
+        out["total"] = data["total"]
+    out = _truncate(out, "results")
+    if out.get("truncated"):
+        out["has_more"] = True
+        out["next_offset"] = offset + out["count"]
+    return out
 
 
-@mcp.tool()
-async def delete_memory(
-    memory_id: str,
-) -> dict[str, Any]:
+def _owned_by_caller(memory: dict[str, Any], user_id: str, agent_id: str | None) -> bool:
+    """Return True when a mem0 memory belongs to the caller's scope."""
+    if memory.get("user_id") != user_id:
+        return False
+    if agent_id and memory.get("agent_id") != agent_id:
+        return False
+    return True
+
+
+@mcp.tool(
+    name="openmemory_delete_memory",
+    annotations={
+        "readOnlyHint": False,
+        "destructiveHint": True,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def delete_memory(memory_id: MemoryId) -> dict[str, Any]:
     """
-    Delete a single memory by its id.
-
-    Note: mem0 deletes by id without a user filter, so ids should only be
-    obtained from this identity's own ``search_memory`` / ``list_memories``
-    results (both scoped to the caller's bucket).
-
-    Args:
-        memory_id: The id of the memory to forget (from search/list results).
+    Delete a single memory by its id. Only memories of your own bucket (and
+    agent scope, when set) can be deleted.
 
     Returns:
-        A status object confirming the deletion.
+        {"status": "deleted", "id": memory_id}.
     """
-    async with httpx.AsyncClient(timeout=config.timeout) as client:
-        response = await client.delete(
-            f"{config.base_url}/memories/{memory_id}", headers=_headers()
+    user_id = _resolve_user_id()
+    agent_id = _resolve_agent_id()
+    path = f"/memories/{quote(memory_id, safe='')}"
+
+    # mem0 deletes by id without any user filter: verify ownership first.
+    memory = await _mem0_request("GET", path, config.timeout)
+    if not isinstance(memory, dict) or not memory.get("id"):
+        raise ToolError(
+            f"Memory '{memory_id}' not found. Use openmemory_list_memories to get valid ids."
         )
-        response.raise_for_status()
-        try:
-            return response.json()
-        except Exception:
-            return {"status": "deleted", "id": memory_id}
+    if not _owned_by_caller(memory, user_id, agent_id):
+        raise ToolError(
+            f"Refusing to delete memory '{memory_id}': it does not belong to your "
+            "identity. Only memories returned by openmemory_search_memory or "
+            "openmemory_list_memories for your own bucket can be deleted."
+        )
+
+    await _mem0_request("DELETE", path, config.timeout)
+    return {"status": "deleted", "id": memory_id}
 
 
 def main():
@@ -248,37 +414,17 @@ def main():
     mcp.run()
 
 
-def serve_sse():
-    """
-    Start the OpenMemory MCP server in SSE (Server-Sent Events) mode.
-
-    Server will be available at: http://{host}:{port}/sse
-    """
-    print("🚀 Starting OpenMemory MCP server in SSE mode...")
-    print(
-        f"📡 Server will be available at: "
-        f"http://{config.server_host}:{config.server_port}/sse"
-    )
-    print(f"🔗 mem0 instance: {config.base_url}")
-    print()
-    mcp.run(
-        transport="sse",
-        host=config.server_host,
-        port=config.server_port,
-    )
-
-
 def serve_http():
     """
-    Start the OpenMemory MCP server in streamable-HTTP mode.
+    Start the OpenMemory MCP server in stateless streamable-HTTP mode.
 
-    This is the modern MCP transport (supersedes SSE). The server exposes a
-    single endpoint at http://{host}:{port}/mcp/ that clients connect to.
+    The server exposes a single endpoint at http://{host}:{port}/mcp.
+    Stateless: no session affinity is needed, so it scales horizontally.
     """
     print("🚀 Starting OpenMemory MCP server in streamable-HTTP mode...")
     print(
         f"📡 Server will be available at: "
-        f"http://{config.server_host}:{config.server_port}/mcp/"
+        f"http://{config.server_host}:{config.server_port}/mcp"
     )
     print(f"🔗 mem0 instance: {config.base_url}")
     print()
@@ -286,6 +432,7 @@ def serve_http():
         transport="http",
         host=config.server_host,
         port=config.server_port,
+        stateless_http=True,
     )
 
 

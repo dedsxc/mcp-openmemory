@@ -1,25 +1,24 @@
-# Use Python slim image for smaller size
-# Container image: ghcr.io/dedsxc/openmemory-mcp (built via release workflow)
-FROM python:3.12-alpine3.17@sha256:fc34b07ec97a4f288bc17083d288374a803dd59800399c76b977016c9fe5b8f2
+# Container image: ghcr.io/dedsxc/mcp-openmemory (built via release workflow)
+FROM python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
 
-# Set working directory
 WORKDIR /app
 
-# Set environment variables
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-# Copy project files
 COPY pyproject.toml ./
 COPY src/ ./src/
 
-# Install dependencies
-RUN pip install --no-cache-dir -e .
+# Non-editable install; sources are not needed at runtime.
+RUN pip install --no-cache-dir . \
+    && rm -rf /app/src \
+    && adduser -D -u 1000 app
 
-# Expose HTTP/SSE port
+USER 1000:1000
+
 EXPOSE 8000
 
-# Run the server in streamable-HTTP mode (production-ready)
+# Stateless streamable-HTTP at /mcp
 CMD ["openmemory-mcp-http"]
