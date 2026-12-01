@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.0](https://github.com/dedsxc/mcp-openmemory/compare/openmemory-mcp-0.3.0...openmemory-mcp-1.0.0) (2026-12-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **mcp:** tools renamed search_memory -> openmemory_search_memory, add_memory -> openmemory_add_memory, list_memories -> openmemory_list_memories, delete_memory -> openmemory_delete_memory. search/list now return an object ({results, count, ...}) instead of a list. The openmemory-mcp-sse entry point is removed.
+
+### Features
+
+* **mcp:** owner-checked delete, prefixed tools, pagination and tests ([#13](https://github.com/dedsxc/mcp-openmemory/issues/13)) ([0cd5eca](https://github.com/dedsxc/mcp-openmemory/commit/0cd5ecafee2f77e2cadfb90ee8017c8744d9be9b))
+
 ## [0.3.0](https://github.com/dedsxc/mcp-openmemory/compare/openmemory-mcp-0.2.0...openmemory-mcp-0.3.0) (2026-07-19)
 
 
